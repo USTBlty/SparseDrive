@@ -40,8 +40,10 @@ class SparseDrive(BaseDetector):
         freeze_backbone=False,
         freeze_neck=False,
         freeze_perception=False,
+        freeze_sparsedrive_backbone=False,
     ):
         super(SparseDrive, self).__init__(init_cfg=init_cfg)
+        self.freeze_sparsedrive_backbone = freeze_sparsedrive_backbone
         if pretrained is not None:
             backbone.pretrained = pretrained
         self.img_backbone = build_backbone(img_backbone)
@@ -75,6 +77,45 @@ class SparseDrive(BaseDetector):
             self.head.map_head.eval()
             for param in self.head.map_head.parameters():
                 param.requires_grad = False    
+        if freeze_sparsedrive_backbone:
+            self._freeze_sparsedrive_backbone_parameters()
+            self._set_sparsedrive_backbone_eval(adapter_train=True)
+
+    def _get_pv_adapter(self):
+        motion_plan_head = getattr(self.head, "motion_plan_head", None)
+        return getattr(motion_plan_head, "pv_adapter", None)
+
+    def _freeze_sparsedrive_backbone_parameters(self):
+        for param in self.parameters():
+            param.requires_grad = False
+        pv_adapter = self._get_pv_adapter()
+        if pv_adapter is not None:
+            for param in pv_adapter.parameters():
+                param.requires_grad = True
+
+    def _set_sparsedrive_backbone_eval(self, adapter_train=True):
+        """Keep frozen SparseDrive deterministic while training only PV adapter."""
+        if not self.freeze_sparsedrive_backbone:
+            return
+        if getattr(self, "img_backbone", None) is not None:
+            self.img_backbone.eval()
+        if getattr(self, "img_neck", None) is not None:
+            self.img_neck.eval()
+        if getattr(self, "depth_branch", None) is not None:
+            self.depth_branch.eval()
+        if self.use_grid_mask and hasattr(self, "grid_mask"):
+            self.grid_mask.eval()
+        if getattr(self, "head", None) is not None:
+            self.head.eval()
+        pv_adapter = self._get_pv_adapter()
+        if pv_adapter is not None:
+            pv_adapter.train(adapter_train)
+
+    def train(self, mode=True):
+        super(SparseDrive, self).train(mode)
+        if self.freeze_sparsedrive_backbone:
+            self._set_sparsedrive_backbone_eval(adapter_train=mode)
+        return self
 
     @auto_fp16(apply_to=("img",), out_fp32=True)
     def extract_feat(self, img, metas=None):

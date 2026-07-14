@@ -13,7 +13,7 @@ num_gpus = 1
 batch_size = 6 if version == "trainval" else 3
 num_iters_per_epoch = int(length[version] // (num_gpus * batch_size))
 num_epochs = 10
-checkpoint_epoch_interval = 10
+checkpoint_epoch_interval = 1
 
 checkpoint_config = dict(
     interval=num_iters_per_epoch * checkpoint_epoch_interval
@@ -163,6 +163,32 @@ num_cmd = 6
 ego_fut_ts = 6
 ego_fut_mode = 6
 queue_length = 21 # history + current
+
+# Version 1: frozen SparseDrive + single path-velocity residual adapter.
+enable_pv_residual_adapter = False
+freeze_sparsedrive_backbone = False
+adapter_num_ctrl = 4
+adapter_hidden_dim = 256
+adapter_max_delta_s = 0.5
+adapter_max_delta_d = 0.3
+adapter_max_delta_v = 0.5
+adapter_dt = 0.5
+adapter_lambda_plan = 1.0
+adapter_lambda_safe = 0.0
+adapter_lambda_res = 1e-2
+adapter_lambda_smooth = 5e-2
+adapter_lambda_vel = 0.2
+adapter_safe_beta = 0.1
+adapter_safe_margin = 2.0
+adapter_near_margin = 5.0
+adapter_ego_radius = 2.25
+adapter_enable_path_residual = True
+adapter_enable_direct_delta_s = True
+adapter_enable_direct_delta_d = True
+adapter_enable_velocity_residual = True
+adapter_enable_velocity_to_path_coupling = False
+adapter_max_vel_path_shift = 0.75
+adapter_use_soft_vel_path_bound = True
 #lat_fut_ts = 15
 #lat_fut_mode = 1024
 #lon_fut_ts = 6
@@ -191,6 +217,7 @@ model = dict(
     freeze_backbone=True,
     freeze_neck=True,
     freeze_perception=False,
+    freeze_sparsedrive_backbone=freeze_sparsedrive_backbone,
     img_backbone=dict(
         type="ResNet",
         depth=50,
@@ -615,10 +642,33 @@ model = dict(
                 ego_fut_ts=ego_fut_ts,
                 ego_fut_mode=ego_fut_mode,
                 num_cmd=num_cmd,
-                use_rescore=False,
+                use_rescore=True,
             ),
             num_det=50,
             num_map=10,
+            enable_pv_residual_adapter=enable_pv_residual_adapter,
+            adapter_num_ctrl=adapter_num_ctrl,
+            adapter_hidden_dim=adapter_hidden_dim,
+            adapter_max_delta_s=adapter_max_delta_s,
+            adapter_max_delta_d=adapter_max_delta_d,
+            adapter_max_delta_v=adapter_max_delta_v,
+            adapter_dt=adapter_dt,
+            adapter_lambda_plan=adapter_lambda_plan,
+            adapter_lambda_safe=adapter_lambda_safe,
+            adapter_lambda_res=adapter_lambda_res,
+            adapter_lambda_smooth=adapter_lambda_smooth,
+            adapter_lambda_vel=adapter_lambda_vel,
+            adapter_safe_beta=adapter_safe_beta,
+            adapter_safe_margin=adapter_safe_margin,
+            adapter_near_margin=adapter_near_margin,
+            adapter_ego_radius=adapter_ego_radius,
+            adapter_enable_path_residual=adapter_enable_path_residual,
+            adapter_enable_direct_delta_s=adapter_enable_direct_delta_s,
+            adapter_enable_direct_delta_d=adapter_enable_direct_delta_d,
+            adapter_enable_velocity_residual=adapter_enable_velocity_residual,
+            adapter_enable_velocity_to_path_coupling=adapter_enable_velocity_to_path_coupling,
+            adapter_max_vel_path_shift=adapter_max_vel_path_shift,
+            adapter_use_soft_vel_path_bound=adapter_use_soft_vel_path_bound,
         ),
         
     ),
@@ -815,6 +865,8 @@ optimizer = dict(
         }
     ),
 )
+if freeze_sparsedrive_backbone:
+    optimizer["constructor"] = "RequiresGradOptimizerConstructor"
 optimizer_config = dict(grad_clip=dict(max_norm=25, norm_type=2))
 lr_config = dict(
     policy="CosineAnnealing",
@@ -839,8 +891,8 @@ eval_mode = dict(
     motion_threshhold=0.2,
 )
 evaluation = dict(
-    interval=num_iters_per_epoch*num_epochs,
+    interval=num_iters_per_epoch,
     eval_mode=eval_mode,
 )
 # ================== pretrained model ========================
-load_from = "ckpt/sparsedrive_small_b2d_stage1.pth"
+load_from = "ckpt/sparsedrive_small_b2d_stage2.pth"
