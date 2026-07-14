@@ -29,7 +29,10 @@ from mmcv.parallel.collate import collate as mm_collate_to_batch_form
 from mmdet.models import build_detector
 from mmdet.datasets.pipelines import Compose
 
-from tools.visualization.visualize import Visualizer
+try:
+    from tools.visualization.visualize import Visualizer
+except ModuleNotFoundError:
+    Visualizer = None
 
 IS_BENCH2DRIVE = os.environ.get('IS_BENCH2DRIVE', None)
 CAMERAS = ['CAM_FRONT', 'CAM_FRONT_RIGHT', 'CAM_FRONT_LEFT', 'CAM_BACK', 'CAM_BACK_LEFT', 'CAM_BACK_RIGHT']
@@ -70,16 +73,492 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
             return value.detach().cpu().numpy()
         return np.asarray(value)
 
+    @staticmethod
+    def _json_safe(value):
+        if torch.is_tensor(value):
+            value = value.detach().cpu().numpy()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, dict):
+            return {str(k): SparseDriveAgent._json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [SparseDriveAgent._json_safe(v) for v in value]
+        return value
+
+    @staticmethod
+    def _parse_route_save_name(save_name):
+        parts = save_name.split("_")
+        parsed = {
+            "route_save_name": save_name,
+            "route_id": None,
+            "scenario": None,
+            "town": None,
+            "weather_id": None,
+        }
+        if len(parts) < 5 or parts[0] != "RouteScenario":
+            return parsed
+        parsed["route_id"] = parts[1]
+        town_idx = None
+        for i, part in enumerate(parts):
+            if part.startswith("Town"):
+                town_idx = i
+                break
+        if town_idx is None:
+            return parsed
+        parsed["town"] = parts[town_idx]
+        rest = parts[town_idx + 1 :]
+        # save_name format:
+        # RouteScenario_${id}_rep0_${town}_${scenario_name}_${weather_id}_${mm}_${dd}_${hh}_${MM}_${ss}
+        if len(rest) >= 6:
+            parsed["scenario"] = "_".join(rest[:-6])
+            parsed["weather_id"] = rest[-6]
+        elif rest:
+            parsed["scenario"] = "_".join(rest)
+        return parsed
+
+    def _plan_stats(self, plan):
+        if plan is None:
+            return None
+        arr = self._to_numpy(plan).astype(np.float64)
+        if arr.ndim == 3 and arr.shape[0] == 1:
+            arr = arr[0]
+        if arr.ndim < 2 or arr.shape[-1] < 2:
+            return {"shape": list(arr.shape)}
+        xy = arr[..., :2]
+        if xy.shape[0] > 1:
+            step_distances = np.linalg.norm(xy[1:] - xy[:-1], axis=-1)
+            velocities = step_distances / max(self.diag_dt, 1e-6)
+        else:
+            step_distances = np.zeros((0,), dtype=np.float64)
+            velocities = np.zeros((0,), dtype=np.float64)
+        return {
+            "shape": list(xy.shape),
+            "waypoints": xy.tolist(),
+            "waypoint_norms": np.linalg.norm(xy, axis=-1).tolist(),
+            "step_distances": step_distances.tolist(),
+            "v_from_waypoints": velocities.tolist(),
+            "mean_v_from_waypoints": float(velocities.mean()) if velocities.size else 0.0,
+            "final_displacement": float(np.linalg.norm(xy[-1])) if xy.size else 0.0,
+        }
+
+    def _adapter_aux_for_diag(self, adapter_aux):
+        if not adapter_aux:
+            return None
+        keys = [
+            "gamma_path",
+            "scale_path",
+            "gamma_vel",
+            "scale_vel",
+            "mean_abs_delta_s",
+            "mean_abs_delta_d",
+            "mean_abs_delta_v",
+            "mean_abs_effective_delta_s",
+            "max_abs_effective_delta_s",
+            "mean_abs_effective_delta_d",
+            "max_abs_effective_delta_d",
+            "mean_abs_effective_delta_v",
+            "max_abs_effective_delta_v",
+            "effective_delta_s",
+            "effective_delta_d",
+            "effective_delta_v",
+            "scaled_effective_delta_s",
+            "scaled_effective_delta_d",
+            "scaled_delta_s_from_v",
+            "scaled_total_effective_delta_s",
+            "delta_s_from_v",
+            "total_effective_delta_s",
+            "inference_scale_s",
+            "inference_scale_d",
+            "temporal_envelope",
+            "tangent",
+            "normal",
+            "segment_displacement_norm",
+            "tangent_angle",
+            "normal_angle",
+            "tangent_angle_change",
+            "low_motion_mask",
+            "tangent_fallback_mask",
+            "tangent_fallback_count",
+            "sample_tangent_fallback_count",
+            "mean_abs_scaled_delta_s",
+            "max_abs_scaled_delta_s",
+            "mean_abs_scaled_delta_d",
+            "max_abs_scaled_delta_d",
+            "selected_command",
+            "selected_mode",
+            "selected_candidate",
+        ]
+        return {
+            key: self._json_safe(adapter_aux[key])
+            for key in keys
+            if key in adapter_aux
+        }
+
+    def _planning_score_for_diag(self, output):
+        if "planning_score" not in output:
+            return None
+        score = self._to_numpy(output["planning_score"]).astype(np.float64)
+        flat = score.reshape(-1)
+        if flat.size == 0:
+            return {"shape": list(score.shape)}
+        return {
+            "shape": list(score.shape),
+            "argmax_flat": int(flat.argmax()),
+            "max": float(flat.max()),
+            "min": float(flat.min()),
+            "mean": float(flat.mean()),
+        }
+
+    def _nearest_agent_for_diag(self):
+        try:
+            world = CarlaDataProvider.get_world()
+            hero = self.hero_actor
+            hero_loc = hero.get_location()
+            hero_tf = hero.get_transform()
+            forward = hero_tf.get_forward_vector()
+            right = hero_tf.get_right_vector()
+            nearest_any = None
+            nearest_front = None
+            actors = list(world.get_actors().filter("vehicle.*"))
+            actors += list(world.get_actors().filter("walker.pedestrian.*"))
+            for actor in actors:
+                if actor.id == hero.id:
+                    continue
+                loc = actor.get_location()
+                dx = loc.x - hero_loc.x
+                dy = loc.y - hero_loc.y
+                dz = loc.z - hero_loc.z
+                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                vel = actor.get_velocity()
+                speed = math.sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z)
+                longitudinal = dx * forward.x + dy * forward.y + dz * forward.z
+                lateral = dx * right.x + dy * right.y + dz * right.z
+                item = {
+                    "id": int(actor.id),
+                    "type_id": actor.type_id,
+                    "distance": float(dist),
+                    "speed": float(speed),
+                    "longitudinal": float(longitudinal),
+                    "lateral": float(lateral),
+                }
+                if nearest_any is None or dist < nearest_any["distance"]:
+                    nearest_any = item
+                if longitudinal > 0.0 and abs(lateral) < 8.0:
+                    if nearest_front is None or longitudinal < nearest_front["longitudinal"]:
+                        nearest_front = item
+            return {"nearest_any": nearest_any, "nearest_front": nearest_front}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    @staticmethod
+    def _vector_for_diag(vector):
+        return [float(vector.x), float(vector.y), float(vector.z)]
+
+    @staticmethod
+    def _rotation_for_diag(rotation):
+        return [float(rotation.roll), float(rotation.pitch), float(rotation.yaw)]
+
+    def _nearby_actor_predictions_for_diag(self, tick_data, output):
+        """Match nearby CARLA actors to decoded SparseDrive detections by XY distance."""
+        try:
+            boxes = self._to_numpy(output.get("boxes_3d", np.empty((0, 9))))
+            scores = self._to_numpy(output.get("scores_3d", np.empty((0,))))
+            labels = self._to_numpy(output.get("labels_3d", np.empty((0,), dtype=np.int64)))
+            trajs = self._to_numpy(output.get("trajs_3d", np.empty((0, 0, 0, 2))))
+            traj_scores = self._to_numpy(output.get("trajs_score", np.empty((0, 0))))
+            instance_ids = (
+                self._to_numpy(output["instance_ids"])
+                if "instance_ids" in output
+                else None
+            )
+            num_predictions = min(
+                len(boxes), len(scores), len(labels), len(trajs), len(traj_scores)
+            )
+            boxes = boxes[:num_predictions]
+            scores = scores[:num_predictions]
+            labels = labels[:num_predictions]
+            trajs = trajs[:num_predictions]
+            traj_scores = traj_scores[:num_predictions]
+
+            hero = self.hero_actor
+            hero_transform = hero.get_transform()
+            hero_location = hero_transform.location
+            forward = hero_transform.get_forward_vector()
+            right = hero_transform.get_right_vector()
+            global2lidar = np.asarray(tick_data["global2lidar"], dtype=np.float64)
+            actors = list(CarlaDataProvider.get_world().get_actors().filter("vehicle.*"))
+            actors += list(
+                CarlaDataProvider.get_world().get_actors().filter(
+                    "walker.pedestrian.*"
+                )
+            )
+            nearby = []
+            for actor in actors:
+                if actor.id == hero.id:
+                    continue
+                transform = actor.get_transform()
+                location = transform.location
+                dx = location.x - hero_location.x
+                dy = location.y - hero_location.y
+                dz = location.z - hero_location.z
+                distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if distance > self.diag_actor_radius:
+                    continue
+                world_right_handed = np.asarray(
+                    [location.x, -location.y, location.z, 1.0], dtype=np.float64
+                )
+                model_lidar = global2lidar @ world_right_handed
+                relative = [
+                    float(dx * right.x + dy * right.y + dz * right.z),
+                    float(dx * forward.x + dy * forward.y + dz * forward.z),
+                    float(dz),
+                ]
+                match = {
+                    "collision_actor_matched_to_prediction": False,
+                    "matching_rule": "nearest decoded box center in model lidar XY",
+                    "matching_threshold_m": self.diag_prediction_match_threshold,
+                    "matching_distance": None,
+                    "matching_iou": None,
+                    "matched_prediction_index": None,
+                    "match_reliable": False,
+                    "prediction": None,
+                }
+                if num_predictions > 0:
+                    distances = np.linalg.norm(
+                        boxes[:, :2].astype(np.float64) - model_lidar[None, :2],
+                        axis=-1,
+                    )
+                    prediction_index = int(np.argmin(distances))
+                    matching_distance = float(distances[prediction_index])
+                    reliable = matching_distance <= self.diag_prediction_match_threshold
+                    match.update(
+                        {
+                            "collision_actor_matched_to_prediction": bool(reliable),
+                            "matching_distance": matching_distance,
+                            "matched_prediction_index": prediction_index,
+                            "match_reliable": bool(reliable),
+                        }
+                    )
+                    if reliable:
+                        box = boxes[prediction_index]
+                        label = int(labels[prediction_index])
+                        mode_scores = traj_scores[prediction_index]
+                        trusted_mode = int(np.argmax(mode_scores)) if mode_scores.size else None
+                        match["prediction"] = {
+                            "detection_score": float(scores[prediction_index]),
+                            "classification": label,
+                            "class_name": (
+                                self.diag_class_names[label]
+                                if 0 <= label < len(self.diag_class_names)
+                                else None
+                            ),
+                            "instance_id": (
+                                int(instance_ids[prediction_index])
+                                if instance_ids is not None
+                                and prediction_index < len(instance_ids)
+                                else None
+                            ),
+                            "box_center": box[:3].tolist(),
+                            "box_size": box[3:6].tolist(),
+                            "heading": float(box[6]) if len(box) > 6 else None,
+                            "velocity": box[7:9].tolist() if len(box) > 8 else None,
+                            "future_trajectories": trajs[prediction_index].tolist(),
+                            "motion_mode_scores": mode_scores.tolist(),
+                            "trusted_motion_mode": trusted_mode,
+                            "trusted_future": (
+                                trajs[prediction_index, trusted_mode].tolist()
+                                if trusted_mode is not None
+                                else None
+                            ),
+                        }
+                bbox = actor.bounding_box
+                velocity = actor.get_velocity()
+                nearby.append(
+                    {
+                        "actor_id": int(actor.id),
+                        "actor_type": actor.type_id,
+                        "distance_to_ego": float(distance),
+                        "world_position": self._vector_for_diag(location),
+                        "world_rotation": self._rotation_for_diag(transform.rotation),
+                        "velocity": self._vector_for_diag(velocity),
+                        "bounding_box_extent": self._vector_for_diag(bbox.extent),
+                        "relative_position_in_ego_frame": relative,
+                        "position_in_model_lidar_frame": model_lidar[:3].tolist(),
+                        "prediction_match": match,
+                    }
+                )
+            nearby.sort(key=lambda item: item["distance_to_ego"])
+            return {
+                "coordinate_convention": "model lidar XY; x=lateral, y=forward",
+                "decoded_prediction_count": int(num_predictions),
+                "actors": nearby,
+            }
+        except Exception as exc:
+            return {"error": str(exc), "actors": []}
+
+    def _traffic_light_for_diag(self):
+        try:
+            if not self.hero_actor.is_at_traffic_light():
+                return {"at_traffic_light": False, "state": None}
+            light = self.hero_actor.get_traffic_light()
+            state = self.hero_actor.get_traffic_light_state()
+            return {
+                "at_traffic_light": True,
+                "state": str(state),
+                "id": int(light.id) if light is not None else None,
+            }
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def _route_progress_for_diag(self, position):
+        """Estimate monotonic progress by projecting onto the original route."""
+        points = getattr(self, "diag_route_points", None)
+        if points is None or len(points) < 2:
+            return None
+        position = np.asarray(position, dtype=np.float64)[:2]
+        starts = points[:-1]
+        segments = points[1:] - starts
+        segment_length_sq = np.sum(segments * segments, axis=1)
+        valid = segment_length_sq > 1e-12
+        if not np.any(valid):
+            return None
+        fractions = np.zeros_like(segment_length_sq)
+        fractions[valid] = np.clip(
+            np.sum((position - starts[valid]) * segments[valid], axis=1)
+            / segment_length_sq[valid],
+            0.0,
+            1.0,
+        )
+        projections = starts + fractions[:, None] * segments
+        distances = np.linalg.norm(projections - position, axis=1)
+        progress_distance = (
+            self.diag_route_cumulative[:-1]
+            + fractions * self.diag_route_segment_lengths
+        )
+        progress_percent = 100.0 * progress_distance / self.diag_route_total_length
+        # Prefer the nearest projection that does not jump substantially
+        # backwards at intersections, then enforce monotonic logged progress.
+        eligible = progress_percent >= self.diag_last_route_progress - 1.0
+        if np.any(eligible):
+            candidate_indices = np.flatnonzero(eligible)
+            index = candidate_indices[np.argmin(distances[eligible])]
+        else:
+            index = int(np.argmin(distances))
+        current = float(np.clip(progress_percent[index], 0.0, 100.0))
+        self.diag_last_route_progress = max(
+            self.diag_last_route_progress, current
+        )
+        return self.diag_last_route_progress
+
+    def _write_diag_tick(self, timestamp, tick_data, control, output, metric_info):
+        if not self.diag_enabled:
+            return
+        desired_speed = self.pid_metadata.get("desired_speed")
+        if tick_data["speed"] < 0.1 and desired_speed is not None and desired_speed > 0.5:
+            self.diag_low_speed_frames += 1
+        else:
+            self.diag_low_speed_frames = 0
+
+        final_plan = output.get("final_planning")
+        raw_plan = output.get("final_planning_raw", final_plan)
+        adapter_aux = output.get("adapter_aux")
+        route_progress = self._route_progress_for_diag(tick_data["pos"])
+        planning_traj = self._plan_stats(final_plan)
+        planning_traj_raw = self._plan_stats(raw_plan)
+        hero_transform = self.hero_actor.get_transform()
+        hero_bbox = self.hero_actor.bounding_box
+        nearby_actor_predictions = self._nearby_actor_predictions_for_diag(
+            tick_data, output
+        )
+        record = {
+            **self.diag_route_info,
+            "run": self.diag_run_info,
+            "tick": int(self.step),
+            "frame": int(self.step),
+            "timestamp": float(timestamp),
+            "sim_time": float(self.step / frame_rate),
+            "route_progress": route_progress,
+            "route_progress_source": "original_route_polyline_projection",
+            "ego_speed": float(tick_data["speed"]),
+            "ego_world_position": self._vector_for_diag(hero_transform.location),
+            "ego_world_rotation": self._rotation_for_diag(hero_transform.rotation),
+            "ego_acceleration": self._json_safe(metric_info.get("acceleration")),
+            "ego_bounding_box_extent": self._vector_for_diag(hero_bbox.extent),
+            "global2lidar": self._json_safe(tick_data["global2lidar"]),
+            "ego2global": self._json_safe(tick_data["ego2global"]),
+            "control": {
+                "throttle": float(control.throttle),
+                "brake": float(control.brake),
+                "steer": float(control.steer),
+            },
+            "pid": {
+                "desired_speed": self._json_safe(desired_speed),
+                "delta": self._json_safe(self.pid_metadata.get("delta")),
+                "angle_final": self._json_safe(self.pid_metadata.get("angle_final")),
+                "target_speed": self._json_safe(desired_speed),
+                "controller_target_point": self._json_safe(
+                    self.pid_metadata.get("target")
+                ),
+                "controller_aim_point": self._json_safe(
+                    self.pid_metadata.get("aim")
+                ),
+            },
+            "command": self._json_safe(self.pid_metadata.get("command")),
+            "local_command_xy": self._json_safe(self.pid_metadata.get("local_command_xy")),
+            "final_planning": planning_traj,
+            "raw_y0": planning_traj_raw,
+            "planning_traj": planning_traj,
+            "planning_traj_raw": planning_traj_raw,
+            "adapter_aux": self._adapter_aux_for_diag(adapter_aux),
+            "planning_score": self._planning_score_for_diag(output),
+            "traffic_light": self._traffic_light_for_diag(),
+            "nearest_agent": self._nearest_agent_for_diag(),
+            "nearby_actor_predictions": nearby_actor_predictions,
+            "blocked_proxy": {
+                "low_speed_frames": int(self.diag_low_speed_frames),
+                "low_speed_seconds": float(self.diag_low_speed_frames / frame_rate),
+                "flag_10s": bool(self.diag_low_speed_frames >= 10 * frame_rate),
+            },
+            "metric_info": self._json_safe(metric_info),
+        }
+        self.diag_buffer.append(
+            json.dumps(self._json_safe(record), ensure_ascii=False)
+        )
+        if len(self.diag_buffer) >= self.diag_flush_interval:
+            self._flush_diag_buffer()
+
+    def _flush_diag_buffer(self):
+        if not getattr(self, "diag_enabled", False):
+            return
+        if not getattr(self, "diag_buffer", None):
+            return
+        with open(self.diag_path, "a") as stream:
+            stream.write("\n".join(self.diag_buffer) + "\n")
+        self.diag_buffer.clear()
+
     def setup(self, path_to_conf_file):
         self.track = autonomous_agent.Track.SENSORS
         self.steer_step = 0
         self.last_moving_status = 0
         self.last_moving_step = -1
         self.last_steer = 0
-        self.config_path = path_to_conf_file.split('+')[0]
-        self.ckpt_path = path_to_conf_file.split('+')[1]
-        self.save_name = path_to_conf_file.split('+')[2]
-        self.gpu_rank = int(path_to_conf_file.split('+')[3])
+        conf_parts = path_to_conf_file.split('+')
+        self.config_path = conf_parts[0]
+        self.ckpt_path = conf_parts[1]
+        # Two evaluator variants are used in this workspace:
+        #   current SparseDriveV2: config+ckpt+route_save_name+gpu_rank
+        #   Bench2Drive-main:     config+ckpt+run_tag+route_save_name
+        # Bench2Drive-main mutates agent_config across routes, so always prefer
+        # the latest non-numeric tail as the route save_name.
+        tail = conf_parts[-1] if conf_parts else ""
+        if tail.lstrip("-").isdigit() and len(conf_parts) >= 4:
+            self.save_name = conf_parts[-2]
+            self.gpu_rank = int(tail)
+        else:
+            self.save_name = tail if len(conf_parts) >= 4 else conf_parts[2]
+            self.gpu_rank = int(os.environ.get("GPU_RANK", 0))
         self.step = -1
         self.wall_start = time.time()
         self.initialized = False
@@ -90,6 +569,124 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
             self.save_interval = cfg.get("save_interval")
         else:
             self.save_interval = save_interval
+        self.disable_visualization = (
+            os.environ.get("SPARSEDRIVE_DISABLE_VIS", "0") == "1"
+        )
+        self.p8_policy_mode = os.environ.get("SPARSEDRIVE_P8_POLICY", "off").strip().lower()
+        if self.p8_policy_mode not in ("off", "p8"):
+            raise ValueError(
+                "SPARSEDRIVE_P8_POLICY must be unset/off/P8; "
+                f"got {self.p8_policy_mode!r}"
+            )
+        self.p8_policy = None
+        self.p8_rule_path = os.environ.get("SPARSEDRIVE_P8_RULE_PATH")
+        self.p8_log_dir = os.environ.get("SPARSEDRIVE_P8_LOG_DIR")
+        self.p8_diagnostics = os.environ.get("SPARSEDRIVE_P8_DIAGNOSTICS", "0") == "1"
+        if self.p8_policy_mode == "p8":
+            if not self.p8_rule_path:
+                raise RuntimeError(
+                    "SPARSEDRIVE_P8_POLICY=P8 requires SPARSEDRIVE_P8_RULE_PATH "
+                    "pointing to a frozen deployable P8 spec. No silent fallback "
+                    "to baseline is allowed."
+                )
+            from team_code.p8_live_policy import P8LivePolicy
+
+            self.p8_policy = P8LivePolicy.from_json(self.p8_rule_path)
+            self.p8_policy.assert_deployable_for_live()
+        self.diag_enabled = os.environ.get("SPARSEDRIVE_DIAG", "0") == "1"
+        self.diag_actor_radius = float(
+            os.environ.get("SPARSEDRIVE_DIAG_ACTOR_RADIUS", "80.0")
+        )
+        self.diag_prediction_match_threshold = float(
+            os.environ.get("SPARSEDRIVE_DIAG_MATCH_THRESHOLD", "4.0")
+        )
+        self.diag_flush_interval = max(
+            1, int(os.environ.get("SPARSEDRIVE_DIAG_FLUSH_INTERVAL", "10"))
+        )
+        self.diag_buffer = []
+        self.diag_class_names = list(cfg.get("class_names", []))
+        self.diag_dt = float(
+            cfg.model.head.motion_plan_head.get("adapter_dt", 0.5)
+            if hasattr(cfg.model.head, "motion_plan_head")
+            else 0.5
+        )
+        self.diag_low_speed_frames = 0
+        self.diag_route_info = self._parse_route_save_name(self.save_name)
+        head_cfg = cfg.model.head.motion_plan_head
+        self.diag_run_info = {
+            "experiment_name": os.environ.get(
+                "SPARSEDRIVE_EXPERIMENT_NAME", pathlib.Path(self.config_path).stem
+            ),
+            "repeat_id": os.environ.get("SPARSEDRIVE_REPEAT_ID"),
+            "run_start_time": os.environ.get("SPARSEDRIVE_START_TIME"),
+            "config": self.config_path,
+            "checkpoint": self.ckpt_path,
+            "carla_server_port": int(
+                os.environ.get("SPARSEDRIVE_CARLA_PORT", "-1")
+            ),
+            "traffic_manager_port_requested": int(
+                os.environ.get("SPARSEDRIVE_TM_PORT_REQUESTED", "-1")
+            ),
+            "traffic_manager_port_actual": int(
+                CarlaDataProvider.get_traffic_manager_port()
+            ),
+            "carla_server_seed": None,
+            "traffic_manager_seed": int(
+                os.environ.get("SPARSEDRIVE_TM_SEED", "0")
+            ),
+            "scenario_runner_random_seed": int(
+                getattr(CarlaDataProvider, "_random_seed", 2000)
+            ),
+            "python_random_seed_configured": None,
+            "numpy_random_seed_configured": None,
+            "pytorch_random_seed_configured": None,
+            "numpy_state_key_at_agent_setup": int(np.random.get_state()[1][0]),
+            "torch_initial_seed_at_agent_setup": int(torch.initial_seed()),
+            "uncontrolled_randomness": [
+                "CARLA server has no seed argument in the current launcher",
+                "Python random is not explicitly seeded",
+                "global NumPy random is not explicitly seeded",
+                "PyTorch random is not explicitly seeded",
+                "GPU kernels and CARLA actor scheduling may remain nondeterministic",
+            ],
+            "adapter_inference_scale_s": head_cfg.get(
+                "adapter_inference_scale_s", 1.0
+            ),
+            "adapter_inference_scale_d": head_cfg.get(
+                "adapter_inference_scale_d", 1.0
+            ),
+            "adapter_inference_temporal_envelope": head_cfg.get(
+                "adapter_inference_temporal_envelope",
+                [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            ),
+            "adapter_tangent_min_displacement": head_cfg.get(
+                "adapter_tangent_min_displacement", 1e-3
+            ),
+            "adapter_enable_tangent_fallback": head_cfg.get(
+                "adapter_enable_tangent_fallback", False
+            ),
+            "use_rescore": bool(
+                cfg.model.head.motion_plan_head.planning_decoder.get(
+                    "use_rescore", False
+                )
+            ),
+            "freeze_sparsedrive_backbone": bool(
+                cfg.model.get("freeze_sparsedrive_backbone", False)
+            ),
+            "p8_policy_mode": self.p8_policy_mode,
+            "p8_rule_path": self.p8_rule_path,
+            "p8_diagnostics": self.p8_diagnostics,
+        }
+        if self.diag_enabled:
+            diag_dir = pathlib.Path(
+                os.environ.get("SPARSEDRIVE_DIAG_DIR", "close_loop_log/diagnostics")
+            )
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            self.diag_path = diag_dir / f"{self.save_name}.jsonl"
+            suffix = 1
+            while self.diag_path.exists():
+                self.diag_path = diag_dir / f"{self.save_name}.{suffix}.jsonl"
+                suffix += 1
 
         if hasattr(cfg, "plugin"):
             if cfg.plugin:
@@ -149,7 +746,19 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
             det_attn_weight = True,
             map_attn_weight = True,
         )
-        self.visualizer = Visualizer(plot_choices, self.save_path, planning_key=cfg.get("anchor_reference_group", "spatial"))
+        if self.disable_visualization:
+            self.visualizer = None
+        else:
+            if Visualizer is None:
+                raise ModuleNotFoundError(
+                    "tools.visualization.visualize is required unless "
+                    "SPARSEDRIVE_DISABLE_VIS=1 is set"
+                )
+            self.visualizer = Visualizer(
+                plot_choices,
+                self.save_path,
+                planning_key=cfg.get("anchor_reference_group", "spatial"),
+            )
    
         self.lidar2cam = {
         'CAM_FRONT':np.array([[ 1.  ,  0.  ,  0.  ,  0.  ],
@@ -246,6 +855,35 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         self.lat_ref, self.lon_ref = _get_latlon_ref(CarlaDataProvider.get_world()) 
         self._route_planner = RoutePlanner(4.0, 50.0, lat_ref=self.lat_ref, lon_ref=self.lon_ref)
         self._route_planner.set_route(self._global_plan, True)
+        if getattr(self, "_plan_gps_HACK", None):
+            self.diag_route_points = np.asarray(
+                [
+                    self._route_planner.gps_to_location(
+                        np.asarray([point["lat"], point["lon"]])
+                    )
+                    for point, _ in self._plan_gps_HACK
+                ],
+                dtype=np.float64,
+            )
+        else:
+            self.diag_route_points = np.asarray(
+                [item[0] for item in self._route_planner.route], dtype=np.float64
+            )
+        if len(self.diag_route_points) > 1:
+            self.diag_route_segment_lengths = np.linalg.norm(
+                self.diag_route_points[1:] - self.diag_route_points[:-1], axis=1
+            )
+            self.diag_route_cumulative = np.concatenate(
+                [np.zeros(1), np.cumsum(self.diag_route_segment_lengths)]
+            )
+            self.diag_route_total_length = max(
+                float(self.diag_route_cumulative[-1]), 1e-12
+            )
+        else:
+            self.diag_route_segment_lengths = np.zeros(0, dtype=np.float64)
+            self.diag_route_cumulative = np.zeros(1, dtype=np.float64)
+            self.diag_route_total_length = 1e-12
+        self.diag_last_route_progress = 0.0
         self._route_planner_far = RoutePlanner(4.0, 50.0, lat_ref=self.lat_ref, lon_ref=self.lon_ref)
         self._route_planner_far.set_route(self._global_plan_far, True)
         self.initialized = True
@@ -503,6 +1141,19 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         self.clock.count("model")
 
         output = output_data_batch[0]['img_bbox']
+        if self.p8_policy_mode == "p8":
+            missing = [
+                key
+                for key in ("p8_evidence", "r10_proposal")
+                if key not in output
+            ]
+            if missing:
+                raise RuntimeError(
+                    "SPARSEDRIVE_P8_POLICY=P8 requested, but the current "
+                    "model output does not expose live P8/R10 evidence required "
+                    f"for safe candidate replacement: missing {missing}. "
+                    "Refusing to silently fallback to baseline."
+                )
         out_truck = self._to_numpy(output["final_planning"])
         if out_truck.ndim == 3 and out_truck.shape[0] == 1:
             out_truck = out_truck[0]
@@ -536,8 +1187,9 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
 
         metric_info = self.get_metric_info()
         self.metric_info[self.step] = metric_info
+        self._write_diag_tick(timestamp, tick_data, control, output, metric_info)
 
-        if self.step % self.save_interval == 0:
+        if not self.disable_visualization and self.step % self.save_interval == 0:
             self.save(tick_data)
 
         return control
@@ -557,9 +1209,11 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         outfile.close()
 
     def destroy(self):
+        self._flush_diag_buffer()
         del self.model
         torch.cuda.empty_cache()
-        self.visualizer.image2video()
+        if self.visualizer is not None:
+            self.visualizer.image2video()
 
     def gps_to_location(self, gps):
         EARTH_RADIUS_EQUA = 6378137.0

@@ -16,6 +16,10 @@ import numpy as np
 import warnings
 warnings.filterwarnings("ignore")
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 CARLA_ROOT = os.environ.get("CARLA_ROOT")
 if CARLA_ROOT is None:
     raise RuntimeError("Please export CARLA_ROOT before running scripts/eval_b2d_multi.py")
@@ -44,16 +48,84 @@ BASE_PORT = 30000
 BASE_TM_PORT = 50000
 IS_BENCH2DRIVE = True
 TEAM_AGENT = "team_code/sparsedrive_b2d_agent.py"
-MODEL_LIST = [
-    "projects/configs/sparsedrive_stage2.py+work_dirs/sparsedrive_stage2/iter_391280.pth+sparsedrive_debug+0",
-]
+B2_CHECKPOINT = (
+    "work_dirs/sparsedrive_stage2_pv_b2_path_only_clearance_rescore_strict_freeze/"
+    "iter_39128.pth"
+)
+BASELINE_CONFIG = "projects/configs/sparsedrive_stage2_b0_baseline_rescore_eval.py"
+BASELINE_CHECKPOINT = "ckpt/sparsedrive_small_b2d_stage2.pth"
+B2_INFERENCE_CONFIGS = {
+    "B2_original": "sparsedrive_stage2_pv_b2_infer_original.py",
+    "B2_s0": "sparsedrive_stage2_pv_b2_infer_s0.py",
+    "B2_s25": "sparsedrive_stage2_pv_b2_infer_s25.py",
+    "B2_s50": "sparsedrive_stage2_pv_b2_infer_s50.py",
+    "B2_s75": "sparsedrive_stage2_pv_b2_infer_s75.py",
+    "B2_d0": "sparsedrive_stage2_pv_b2_infer_d0.py",
+    "B2_d50": "sparsedrive_stage2_pv_b2_infer_d50.py",
+    "B2_envelope_A": "sparsedrive_stage2_pv_b2_infer_envelope_a.py",
+    "B2_envelope_B": "sparsedrive_stage2_pv_b2_infer_envelope_b.py",
+    "B2_envelope_C": "sparsedrive_stage2_pv_b2_infer_envelope_c.py",
+    "B2_fallback_off": "sparsedrive_stage2_pv_b2_infer_original.py",
+    "B2_fallback_on": "sparsedrive_stage2_pv_b2_infer_fallback_on.py",
+}
+MODEL_REGISTRY = {
+    name: f"projects/configs/{config}+{B2_CHECKPOINT}+{name}+0"
+    for name, config in B2_INFERENCE_CONFIGS.items()
+}
+MODEL_REGISTRY["stage2_baseline"] = (
+    f"{BASELINE_CONFIG}+{BASELINE_CHECKPOINT}+stage2_baseline+0"
+)
+MODEL_REGISTRY["route2164_attribution_baseline"] = (
+    f"{BASELINE_CONFIG}+{BASELINE_CHECKPOINT}+route2164_attribution_baseline+0"
+)
+MODEL_REGISTRY["route2164_attribution_b2"] = (
+    "projects/configs/sparsedrive_stage2_pv_b2_infer_original.py+"
+    f"{B2_CHECKPOINT}+route2164_attribution_b2+0"
+)
+for repeat_index in range(1, 4):
+    repeat_id = f"{repeat_index:02d}"
+    baseline_name = f"route2164_baseline_repeat_{repeat_id}"
+    b2_name = f"route2164_b2_repeat_{repeat_id}"
+    MODEL_REGISTRY[baseline_name] = (
+        f"{BASELINE_CONFIG}+{BASELINE_CHECKPOINT}+{baseline_name}+0"
+    )
+    MODEL_REGISTRY[b2_name] = (
+        "projects/configs/sparsedrive_stage2_pv_b2_infer_original.py+"
+        f"{B2_CHECKPOINT}+{b2_name}+0"
+    )
+requested_models = os.environ.get("B2D_MODELS", "B2_original").split(",")
+requested_models = [name.strip() for name in requested_models if name.strip()]
+unknown_models = [name for name in requested_models if name not in MODEL_REGISTRY]
+if unknown_models:
+    raise KeyError(
+        f"Unknown B2D_MODELS {unknown_models}; choices={sorted(MODEL_REGISTRY)}"
+    )
+MODEL_LIST = [MODEL_REGISTRY[name] for name in requested_models]
 
 ## b2d220
-GPU_RANK_LIST = [0]
-CARLA_GPU_RANK_LIST = [0]
+GPU_RANK_LIST = [
+    int(value) for value in os.environ.get("B2D_MODEL_GPUS", "0").split(",")
+]
+CARLA_GPU_RANK_LIST = [
+    int(value) for value in os.environ.get("B2D_CARLA_GPUS", "0").split(",")
+]
+if len(CARLA_GPU_RANK_LIST) < len(GPU_RANK_LIST):
+    raise ValueError("B2D_CARLA_GPUS must provide at least one entry per task")
 
-SUBSET_LEN = 220
-BASE_ROUTES = "leaderboard/data/bench2drive220"
+ROUTE_IDS = [
+    route_id.strip()
+    for route_id in os.environ.get("B2D_ROUTE_IDS", "").split(",")
+    if route_id.strip()
+]
+SUBSET_LEN = len(ROUTE_IDS) if ROUTE_IDS else int(
+    os.environ.get("B2D_SUBSET_LEN", "12")
+)
+BASE_ROUTES = os.environ.get(
+    "B2D_BASE_ROUTES", "close_loop_subsets/b2_sanity_routes_12"
+)
+ROUTE_TAG = "_".join(ROUTE_IDS) if ROUTE_IDS else str(SUBSET_LEN)
+DRY_RUN = os.environ.get("B2D_DRY_RUN", "0") == "1"
+TRAFFIC_MANAGER_SEED = int(os.environ.get("B2D_TM_SEED", "0"))
 
 CHALLENGE_TRACK_CODENAME = "SENSORS"
 TASK_NUM = len(GPU_RANK_LIST)
@@ -81,8 +153,15 @@ def split_xml(base_route, task_num, subset_len):
     tree = ET.parse(f'{base_route}.xml')
     root = tree.getroot()
     case = root.findall('route')
-    case = sort_root(case)
-    case = case[:subset_len]
+    if ROUTE_IDS:
+        by_id = {route.attrib["id"]: route for route in case}
+        missing = [route_id for route_id in ROUTE_IDS if route_id not in by_id]
+        if missing:
+            raise KeyError(f"Routes not found in {base_route}.xml: {missing}")
+        case = [by_id[route_id] for route_id in ROUTE_IDS]
+    else:
+        case = sort_root(case)
+        case = case[:subset_len]
     new_root = ET.Element("routes")
     for x in case:
         new_root.append(x)
@@ -246,6 +325,9 @@ def test_one_model(MODEL_NAME):
     split_xml(BASE_ROUTES, TASK_NUM, SUBSET_LEN)
     
     TEAM_CONFIG = MODEL_NAME
+    experiment_name = MODEL_NAME.split("+")[2]
+    repeat_id = experiment_name.rsplit("_", 1)[-1]
+    experiment_start_time = time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
     def get_command(i):
         port = BASE_PORT + i * 150
@@ -259,6 +341,7 @@ def test_one_model(MODEL_NAME):
         python_command = f'''
             export CARLA_ROOT={CARLA_ROOT}
             export CARLA_SERVER=$CARLA_ROOT/CarlaUE4.sh
+            export PYTHONPATH=$PYTHONPATH:{REPO_ROOT}
             export PYTHONPATH=$PYTHONPATH:$CARLA_ROOT/PythonAPI
             export PYTHONPATH=$PYTHONPATH:$CARLA_ROOT/PythonAPI/carla
             export PYTHONPATH=$PYTHONPATH:$CARLA_ROOT/PythonAPI/carla/dist/carla-0.9.15-py3.7-linux-x86_64.egg
@@ -267,7 +350,14 @@ def test_one_model(MODEL_NAME):
             export PYTHONPATH=$PYTHONPATH:scenario_runner
             export SCENARIO_RUNNER_ROOT=scenario_runner
             export IS_BENCH2DRIVE=True
-            python3 leaderboard/leaderboard/leaderboard_evaluator.py \\
+            export SPARSEDRIVE_EXPERIMENT_NAME={experiment_name}
+            export SPARSEDRIVE_REPEAT_ID={repeat_id}
+            export SPARSEDRIVE_CARLA_PORT={port}
+            export SPARSEDRIVE_TM_PORT_REQUESTED={tm_port}
+            export SPARSEDRIVE_TM_SEED={TRAFFIC_MANAGER_SEED}
+            export SPARSEDRIVE_START_TIME={experiment_start_time}
+            export SPARSEDRIVE_DIAG_DIR=close_loop_log/diagnostics
+            {sys.executable} leaderboard/leaderboard/leaderboard_evaluator.py \\
                 --routes={route} \\
                 --repetitions=1 \\
                 --track=SENSORS \\
@@ -279,6 +369,7 @@ def test_one_model(MODEL_NAME):
                 --resume=True \\
                 --port={port} \\
                 --traffic-manager-port={tm_port} \\
+                --traffic-manager-seed={TRAFFIC_MANAGER_SEED} \\
                 --gpu-rank={gpu_rank} >> close_loop_log/log/b2d_python_{str(i).zfill(2)}.log 2>&1 
         '''
 
@@ -358,12 +449,43 @@ def test_one_model(MODEL_NAME):
     os.system("ps aux |grep leaderboard_evaluator.py |grep -v grep | awk '{print $2}' | xargs -r kill -9")
 
 if __name__ == '__main__':
+    if DRY_RUN:
+        route_tree = ET.parse(f"{BASE_ROUTES}.xml")
+        available = {
+            route.attrib["id"] for route in route_tree.getroot().findall("route")
+        }
+        missing = [route_id for route_id in ROUTE_IDS if route_id not in available]
+        if missing:
+            raise KeyError(f"Routes not found in {BASE_ROUTES}.xml: {missing}")
+        print("dry_run=True")
+        print(f"models={requested_models}")
+        print(f"base_routes={BASE_ROUTES}.xml")
+        print(f"route_ids={ROUTE_IDS}")
+        print(f"subset_len={SUBSET_LEN}")
+        print(f"task_num={TASK_NUM}")
+        print(f"model_gpus={GPU_RANK_LIST}")
+        print(f"carla_gpus={CARLA_GPU_RANK_LIST}")
+        print(f"traffic_manager_seed={TRAFFIC_MANAGER_SEED}")
+        for model_name in MODEL_LIST:
+            config, checkpoint, tag, gpu = model_name.split("+")
+            print(
+                f"{tag}: config={config} config_exists={os.path.exists(config)} "
+                f"checkpoint={checkpoint} checkpoint_exists={os.path.exists(checkpoint)} "
+                f"agent_gpu={gpu}"
+            )
+        sys.exit(0)
+
     for model_name in MODEL_LIST:
         os.system("ps aux |grep CarlaUE4 |grep -v grep | awk '{print $2}' | xargs -r kill -9")
         os.system("ps aux |grep leaderboard_evaluator.py |grep -v grep | awk '{print $2}' | xargs -r kill -9")
 
         test_one_model(model_name)
-        model_tag = model_name.split("/")[1]
+        model_tag = model_name.split("+")[2]
+        output_dir = (
+            f"close_loop_logs_save_new/close_loop_log_{model_tag}_route_{ROUTE_TAG}"
+        )
+        if os.path.exists(output_dir):
+            output_dir = f"{output_dir}_{time.strftime('%Y%m%d_%H%M%S')}"
         os.system(f"mv close_loop_log/videos close_loop_log/videos_{model_tag}_route_{SUBSET_LEN}")
-        os.system(f"mv close_loop_log/ close_loop_logs_save_new/close_loop_log_{model_tag}_route_{SUBSET_LEN}")
+        os.system(f"mv close_loop_log/ {output_dir}")
         print(f"End of evaluation of {model_tag}")
